@@ -1,0 +1,35 @@
+# macOS system files
+.DS_Store
+
+# Python cache files
+__pycache__/
+*.pyc
+*.pyo
+
+# Virtual environments
+.venv/
+venv/
+
+# Numerical experiment output directories
+results/
+snapshots/
+out_stokes/
+error_time_plots/
+*_frames/
+
+# Generated simulation data
+*.h5
+*.xdmf
+*.npz
+*.npy
+
+# Generated animations
+*.gif
+*.mp4
+
+# Generated plots
+*.png
+
+# IDE settings
+.vscode/
+.idea/
