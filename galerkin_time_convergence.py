@@ -20,6 +20,36 @@ from dolfinx.fem import (
 )
 from dolfinx.fem.petsc import LinearProblem, create_vector
 
+"""
+Unsteady incompressible Stokes solver using Galerkin FEM.
+
+Mathematical problem
+--------------------
+    du/dt - mu * Laplacian(u) + grad(p) = f
+    div(u) = 0
+
+Numerical methods
+-----------------
+- Taylor-Hood P2-P1 finite elements.
+- Backward Euler time discretization.
+- Zero-mean pressure constraint.
+
+Supported experiments
+---------------------
+- Manufactured solution temporal convergence.
+- Unforced kinetic energy decay.
+- Constant Gaussian forcing.
+- Alternating Gaussian forcing.
+
+Outputs
+-------
+- Velocity snapshots.
+- Kinetic energy histories.
+- Temporal convergence data.
+- Flow visualizations.
+"""
+
+
 # # ============================================================
 # # EXPERIMENT CONFIGURATION
 # # ============================================================
