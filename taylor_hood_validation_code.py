@@ -47,10 +47,10 @@ from dolfinx.fem.petsc import LinearProblem
 
 mu = 1.0
 sigma = 0.08
-N_values = [16, 32, 64, 128]
+N_values = [16,32,64,128]
 comm = MPI.COMM_WORLD
 
-GAUSSIAN_CENTER = np.array([0.75, 0.75])
+GAUSSIAN_CENTER = np.array([0.5, 0.5])
 
 
 def solve(N):
@@ -149,7 +149,66 @@ if comm.rank == 0:
           f"{'mu|grad u|^2':>13} {'max|u|':>10} {'||div u||':>10}")
 for N in N_values:
     r = solve(N)
+    # if comm.rank == 0:
+    #     print(f"{r['N']:>5} {r['E1']:11.4e} {r['E2']:11.4e} {r['KE']:11.4e} "
+    #           f"{r['power_in']:11.4e} {r['dissipation']:13.4e} "
+    #           f"{r['max_u']:10.3e} {r['div_u']:10.2e}")
+    energy_results = []
+
+if comm.rank == 0:
+    print(f"{'N':>5} {'E1':>11} {'E2':>11} {'KE':>11} {'(f,u)':>11} "
+          f"{'mu|grad u|^2':>13} {'max|u|':>10} {'||div u||':>10}")
+
+for N in N_values:
+    r = solve(N)
+
     if comm.rank == 0:
+        energy_results.append((N, r["KE"]))
+
         print(f"{r['N']:>5} {r['E1']:11.4e} {r['E2']:11.4e} {r['KE']:11.4e} "
               f"{r['power_in']:11.4e} {r['dissipation']:13.4e} "
               f"{r['max_u']:10.3e} {r['div_u']:10.2e}")
+
+
+# Convert a number to LaTeX scientific notation
+def latex_scientific(value, precision=12):
+    mantissa, exponent = f"{value:.{precision}e}".split("e")
+    return rf"{mantissa}\times10^{{{int(exponent)}}}"
+
+
+# Generate LaTeX table
+if comm.rank == 0:
+    print("\nLaTeX table:\n")
+
+    print(r"\begin{table}[ht]")
+    print(r"    \centering")
+    print(
+        r"    \caption{$P2-P1$ Finite Element solution of "
+        r"\eqref{problem:stokes_gaussian_forcing} and kinetic "
+        r"energy under mesh refinement. Gaussian forcing given by "
+        r"$[\exp(-((x - 0.5)^2 + (y - 0.5)^2) / "
+        r"(2 \cdot 0.08^2)),0]^T$, zero Dirichlet boundary "
+        r"conditions.}"
+    )
+    print(
+        r"    \label{tab:galerkin_validation_vs_mesh_size_vs_energy_steady_problem}"
+    )
+    print(r"    \begin{tabular}{cc}")
+    print(r"        \hline")
+    print(r"        $N$ & Kinetic Energy \\")
+    print(r"        \hline")
+
+    for N, KE in energy_results:
+        energy_latex = latex_scientific(KE)
+
+        if N == max(N_values):
+            print(
+                rf"        \textbf{{{N}}} & "
+                rf"$\mathbf{{{energy_latex}}}$ \\"
+            )
+        else:
+            print(rf"        {N} & ${energy_latex}$ \\")
+
+    print(r"        \hline")
+    print(r"    \end{tabular}")
+    print(r"\end{table}")

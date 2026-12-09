@@ -1,3 +1,70 @@
+"""
+Unsteady incompressible Stokes solver using Galerkin FEM.
+
+Mathematical problem
+--------------------
+    du/dt - mu * Laplacian(u) + grad(p) = f
+    div(u) = 0
+
+    Homogeneous Dirichlet velocity boundary conditions
+    on the unit square.
+
+Numerical methods
+-----------------
+- Taylor-Hood P2-P1 finite elements.
+- Backward Euler time discretization.
+- Constant-pressure nullspace treatment.
+- PETSc MINRES solver with block preconditioning.
+
+Supported experiments
+---------------------
+temporal_convergence:
+    Manufactured solution verification using L2 and H1
+    seminorm velocity errors under time-step refinement.
+
+zero_forcing:
+    Unforced kinetic energy decay.
+    Comparison of final-time kinetic energies with
+    continuous-time and backward Euler spectral references.
+    Verification of spectral truncation error.
+
+constant_gaussian:
+    Single, double, and alternating Gaussian forcing.
+    Investigation of kinetic energy scaling with forcing
+    magnitude for multiple Gaussian centers.
+
+Configuration
+-------------
+Select the experiment using EXPERIMENT.
+
+Set N, MU, T_FINAL, and DT_VALUES to specify the
+mesh resolution, viscosity, final time, and time steps.
+
+For Gaussian forcing, configure FORCING_MODES,
+GAUSSIAN_CENTERS, GAUSSIAN_SIGMA, GAUSSIAN_AMPLITUDE,
+FORCING_MULTIPLIERS, and ALTERNATE_PERIOD.
+
+Spectral verification requires the Stokes eigenpairs
+and velocity mass matrix generated on the same mesh
+with matching velocity degree-of-freedom ordering.
+
+Outputs
+-------
+- Velocity snapshots.
+- Kinetic energy histories.
+- Temporal convergence data.
+- Observed temporal convergence rates.
+- Spectral verification results and relative errors.
+- NPZ and CSV files organized by experiment under results/.
+
+Additional plotting and velocity animation functions
+are provided for visualization.
+
+Usage
+-----
+    python galerkin_time_convergence.py
+"""
+
 from pathlib import Path
 
 import numpy as np
@@ -20,34 +87,8 @@ from dolfinx.fem import (
 )
 from dolfinx.fem.petsc import LinearProblem, create_vector
 
-"""
-Unsteady incompressible Stokes solver using Galerkin FEM.
+from scipy.sparse import load_npz
 
-Mathematical problem
---------------------
-    du/dt - mu * Laplacian(u) + grad(p) = f
-    div(u) = 0
-
-Numerical methods
------------------
-- Taylor-Hood P2-P1 finite elements.
-- Backward Euler time discretization.
-- Zero-mean pressure constraint.
-
-Supported experiments
----------------------
-- Manufactured solution temporal convergence.
-- Unforced kinetic energy decay.
-- Constant Gaussian forcing.
-- Alternating Gaussian forcing.
-
-Outputs
--------
-- Velocity snapshots.
-- Kinetic energy histories.
-- Temporal convergence data.
-- Flow visualizations.
-"""
 
 
 # # ============================================================
@@ -71,38 +112,51 @@ EXPERIMENT = "constant_gaussian"
 N = 64
 MU = 1.0
 T_FINAL = 1.0
-FORCING_MULTIPLIER = 1.0
 
+
+#All forcing modes are FORCING_MODES = ["G_0", "0_G", "G1_G2", "alt_G1_G2" ]
 FORCING_MODES = [
-    "G_0",
-    "0_G",
-    "G1_G2",
-    "alt_G1_G2" 
+    "G_0" 
 ]
 
 ALTERNATE_PERIOD = 0.25
+
+EIGEN_DIR = Path(f"results/stokes_eigenfunctions/N_{N}")
 
 if EXPERIMENT == "temporal_convergence":
     DT_VALUES = [0.1, 0.05, 0.025, 0.0125, 0.00625]
     OUTPUT_DIR = Path(f"results/galerkin_time_convergence/N_{N}")
 
 elif EXPERIMENT == "zero_forcing":
-    DT_VALUES = [0.005]
+    DT_VALUES = [0.01, 0.005, 0.0025, 0.00125]
     OUTPUT_DIR = Path(f"results/galerkin_zero_forcing/N_{N}")
 
 elif EXPERIMENT == "constant_gaussian":
     DT_VALUES = [0.005]
     OUTPUT_DIR = Path(f"results/galerkin_constant_gaussian/N_{N}")
     
-    GAUSSIAN_CENTER = (0.25, 0.25)
+    GAUSSIAN_CENTERS = [
+    (0.25, 0.25),
+    (0.5, 0.5),
+    (0.75, 0.75),
+]
     GAUSSIAN_SIGMA = 0.08
-    GAUSSIAN_AMPLITUDE = 1.0
+    GAUSSIAN_AMPLITUDE = 1
+
+    FORCING_MULTIPLIERS = [1.0, 100.0]
+
+    FORCING_MODES = ["G_0"]
 
 else:
     raise ValueError(f"Unknown experiment: {EXPERIMENT}")
 
 
-def solve_for_dt(msh, V, Q, bcs, dt, experiment, forcing_mode=None):
+def solve_for_dt(
+    msh, V, Q, bcs, dt, experiment,
+    forcing_mode=None,
+    gaussian_center=None,
+    forcing_multiplier=1.0,
+):
     """Run one Galerkin/backward Euler experiment for a given dt."""
     if dt <= 0 or T_FINAL <= 0:
         raise ValueError("dt and T_FINAL must be positive")
@@ -145,7 +199,7 @@ def solve_for_dt(msh, V, Q, bcs, dt, experiment, forcing_mode=None):
         # forcing = 100*ufl.as_vector((G, 0.0))
 
         # u_prev.x.array[:] = 0.0
-        xc, yc = GAUSSIAN_CENTER
+        xc, yc = gaussian_center
         xc2, yc2 = 1.0 - xc, 1.0 - yc
         sigma = GAUSSIAN_SIGMA
 
@@ -175,11 +229,11 @@ def solve_for_dt(msh, V, Q, bcs, dt, experiment, forcing_mode=None):
             raise ValueError(f"Unknown forcing_mode: {forcing_mode}")
 
         if forcing_mode in ("G_0", "0_G"):
-            forcing = FORCING_MULTIPLIER * 100.0 * ufl.as_vector(
+            forcing = forcing_multiplier * ufl.as_vector(
                 (w1 * G1, w2 * G1)
             )
         else:
-            forcing = FORCING_MULTIPLIER * 100.0 * ufl.as_vector(
+            forcing = forcing_multiplier * ufl.as_vector(
                 (w1 * G1, w2 * G2)
             )
 
@@ -389,11 +443,12 @@ def save_zero_forcing(results):
             OUTPUT_DIR / f"{stem}.npz",
             times=times,
             energies=energies,
+            initial_velocity=r["velocity_snapshots"][0],
+            final_velocity=r["velocity_snapshots"][-1],
             N=N,
             dt=dt,
             T_final=T_FINAL,
-            mu=MU,
-        )
+            mu=MU,)
 
         np.savetxt(
             OUTPUT_DIR / f"{stem}.csv",
@@ -409,6 +464,289 @@ def save_zero_forcing(results):
         print(f"Maximum energy increase: "
               f"{max(0.0, np.max(np.diff(energies))):.3e}")
         
+def compute_spectral_reference(initial_velocity):
+    """
+    Compute the Stokes spectral projection coefficients
+    of the initial velocity.
+
+    Assumes that the saved eigenvectors and mass matrix
+    use the same velocity DOF ordering as initial_velocity.
+    """
+
+    eigen_file = EIGEN_DIR / "stokes_eigenpairs.npz"
+    mass_file = EIGEN_DIR / "mass_matrix.npz"
+
+    with np.load(eigen_file) as data:
+        eigenvalues = data["eigenvalues"]
+        eigenvectors = data["eigenvectors"]
+
+    M = load_npz(mass_file)
+
+    U0 = np.asarray(initial_velocity).reshape(-1)
+
+    # Check dimensions
+    if M.shape != (len(U0), len(U0)):
+        raise ValueError(
+            "Mass matrix and initial velocity dimensions "
+            "do not match."
+        )
+
+    # Ensure eigenvectors are stored as columns
+    if eigenvectors.shape[0] != len(U0):
+        eigenvectors = eigenvectors.T
+
+    if eigenvectors.shape != (len(U0), len(eigenvalues)):
+        raise ValueError(
+            "Eigenvector dimensions do not match."
+        )
+
+    # Sort eigenpairs in ascending eigenvalue order
+    order = np.argsort(eigenvalues)
+
+    eigenvalues = eigenvalues[order]
+    eigenvectors = eigenvectors[:, order].copy()
+
+    # Mass-normalize each eigenvector
+    for j in range(len(eigenvalues)):
+        Uj = eigenvectors[:, j]
+
+        norm_M = np.sqrt(
+            np.real(np.vdot(Uj, M @ Uj))
+        )
+
+        eigenvectors[:, j] /= norm_M
+
+    # Compute spectral projection coefficients
+    coefficients = eigenvectors.conj().T @ (M @ U0)
+
+    # Kinetic energy associated with each eigenmode
+    modal_energies = 0.5 * np.abs(coefficients)**2
+
+    # Initial kinetic energy
+    E0 = 0.5 * np.real(np.vdot(U0, M @ U0))
+
+    print("\nStokes spectral reference:")
+    print(f"Initial kinetic energy: {E0:.12e}")
+
+    print(
+        f"{'Mode':>6} "
+        f"{'Eigenvalue':>18} "
+        f"{'Coefficient':>18} "
+        f"{'Modal energy':>18}"
+    )
+
+    for j in range(len(eigenvalues)):
+        print(
+            f"{j+1:6d} "
+            f"{eigenvalues[j]:18.10f} "
+            f"{coefficients[j]:18.10e} "
+            f"{modal_energies[j]:18.10e}"
+        )
+
+    print(f"\nFirst eigenvalue: {eigenvalues[0]:.12f}")
+    print(f"First-mode energy: {modal_energies[0]:.12e}")
+
+    print(
+        "Fraction of initial energy captured: "
+        f"{np.sum(modal_energies) / E0:.8f}"
+    )
+
+    # Verify mass orthonormality
+    gram = eigenvectors.conj().T @ (M @ eigenvectors)
+
+    orthogonality_error = np.max(
+        np.abs(gram - np.eye(len(eigenvalues)))
+    )
+
+    print(
+        f"Mass orthonormality error: "
+        f"{orthogonality_error:.12e}"
+    )
+
+    return {
+        "eigenvalues": eigenvalues,
+        "coefficients": coefficients,
+        "modal_energies": modal_energies,
+        "E0": E0,
+    }
+
+def verify_spectral_truncation(spectral):
+
+    eigenvalues = spectral["eigenvalues"]
+    E0 = spectral["E0"]
+
+    E_ref = compute_continuous_energy_reference(
+        [T_FINAL], spectral
+    )[0]
+
+    # Upper bound on the neglected modal energy
+    tail_bound = E0 * np.exp(
+        -2.0 * MU * eigenvalues[-1] * T_FINAL
+    )
+
+    relative_tail_bound = tail_bound / E_ref
+
+    print("\nSpectral truncation verification")
+    print(f"Number of eigenmodes: {len(eigenvalues)}")
+    print(f"Largest eigenvalue: {eigenvalues[-1]:.12e}")
+    print(f"Reference energy: {E_ref:.12e}")
+    print(f"Spectral tail bound: {tail_bound:.12e}")
+    print(f"Relative tail bound: {relative_tail_bound:.12e}")
+
+def compute_continuous_energy_reference(times, spectral):
+    """
+    Evaluate the truncated continuous-time Stokes
+    spectral energy reference.
+    """
+
+    times = np.atleast_1d(times)
+
+    eigenvalues = spectral["eigenvalues"]
+    modal_energies = spectral["modal_energies"]
+
+    decay = np.exp(
+        -2.0 * MU
+        * np.outer(times, eigenvalues)
+    )
+
+    return decay @ modal_energies
+
+def compute_backward_euler_energy_reference(
+    times, dt, spectral
+):
+    """
+    Evaluate the truncated backward Euler spectral
+    energy reference at discrete time levels.
+    """
+
+    times = np.atleast_1d(times)
+
+    eigenvalues = spectral["eigenvalues"]
+    modal_energies = spectral["modal_energies"]
+
+    nsteps = np.rint(times / dt).astype(int)
+
+    if not np.allclose(times, nsteps * dt):
+        raise ValueError("Times must be discrete time levels.")
+
+    decay = np.exp(
+        -2.0 * np.outer(
+            nsteps,
+            np.log1p(MU * eigenvalues * dt)
+        )
+    )
+
+    return decay @ modal_energies
+
+def plot_zero_forcing_energy_decay(results):
+    """
+    Compare unforced kinetic energy decay for different
+    time-step sizes using regular sampling in time.
+    """
+
+    lambda_1 = 52.3447153359
+    dt_sample = 0.01
+
+    fig, ax = plt.subplots(figsize=(9, 6))
+
+    for r in results:
+        dt = r["dt"]
+        times = r["times"]
+        energies = r["energies"]
+
+        stride = int(round(dt_sample / dt))
+
+        ax.semilogy(
+            times[::stride],
+            energies[::stride],
+            marker="o",
+            markersize=3,
+            linewidth=1.5,
+            label=rf"Galerkin FEM, $\Delta t={dt:g}$"
+        )
+
+    # Continuous Stokes energy decay bound
+    E0 = results[0]["energies"][0]
+
+    t_ref = np.linspace(0, T_FINAL, 1001)
+
+    E_bound = E0 * np.exp(
+        -2.0 * MU * lambda_1 * t_ref
+    )
+
+    ax.semilogy(
+        t_ref,
+        E_bound,
+        "k--",
+        linewidth=2,
+        label="Continuous Stokes energy bound"
+    )
+
+    ax.set_xlabel("Time")
+    ax.set_ylabel("Kinetic Energy")
+    ax.set_title(
+        "Unforced Kinetic Energy Decay\n"
+        rf"$N={N}$, $\mu={MU:g}$"
+    )
+
+    ax.grid(True, which="both", alpha=0.3)
+    ax.legend()
+
+    fig.tight_layout()
+
+    filename = OUTPUT_DIR / f"energy_decay_comparison_N_{N}.png"
+
+    fig.savefig(filename, dpi=300, bbox_inches="tight")
+    plt.close(fig)
+
+    print(f"Saved: {filename}") 
+
+def plot_final_time_kinetic_energy(results):
+    """
+    Plot final-time kinetic energy versus time-step size.
+    """
+
+    dts = np.array([r["dt"] for r in results])
+    final_energies = np.array([
+        r["energies"][-1] for r in results
+    ])
+
+    order = np.argsort(dts)
+
+    fig, ax = plt.subplots(figsize=(8, 5))
+
+    ax.loglog(
+        dts[order],
+        final_energies[order],
+        "o-",
+        linewidth=2,
+        label="Galerkin FEM"
+    )
+
+    ax.set_xlabel(r"Time-step size $\Delta t$")
+    ax.set_ylabel(r"Final kinetic energy $E(1)$")
+
+    ax.set_title(
+        "Final-Time Kinetic Energy Under Time-Step Refinement"
+    )
+
+    ax.grid(True, which="both", alpha=0.3)
+    ax.legend()
+
+    fig.tight_layout()
+
+    filename = OUTPUT_DIR / f"final_time_energy_N_{N}.png"
+
+    fig.savefig(filename, dpi=300, bbox_inches="tight")
+    plt.close(fig)
+
+    print("\nFinal-time kinetic energies:")
+    print(f"{'dt':>12} {'E(T)':>20}")
+
+    for dt, energy in zip(dts, final_energies):
+        print(f"{dt:12.6f} {energy:20.12e}")
+
+    print(f"\nSaved: {filename}")
 # def save_constant_gaussian(results, V):
 #     for r in results:
 #         dt = r["dt"]
@@ -431,7 +769,11 @@ def save_zero_forcing(results):
 #             forcing_multiplier=FORCING_MULTIPLIER,
 #         )
 
-def save_constant_gaussian(results, V, mode):
+def save_constant_gaussian(
+    results, V, mode,
+    gaussian_center,
+    forcing_multiplier,
+):
 
     mode_dir = OUTPUT_DIR / mode
     mode_dir.mkdir(parents=True, exist_ok=True)
@@ -441,9 +783,9 @@ def save_constant_gaussian(results, V, mode):
 
         stem = (
             f"constant_gaussian_N_{N}_dt_{dt:g}"
-            f"_xc_{GAUSSIAN_CENTER[0]:g}"
-            f"_yc_{GAUSSIAN_CENTER[1]:g}"
-        )
+            f"_xc_{gaussian_center[0]:g}"
+            f"_yc_{gaussian_center[1]:g}"
+            f"_fs_{forcing_multiplier:g}")
 
         np.savez_compressed(
             mode_dir / f"{stem}.npz",
@@ -455,10 +797,10 @@ def save_constant_gaussian(results, V, mode):
             dt=dt,
             T_final=T_FINAL,
             mu=MU,
-            center=np.asarray(GAUSSIAN_CENTER),
+            center=np.asarray(gaussian_center),
             sigma=GAUSSIAN_SIGMA,
             amplitude=GAUSSIAN_AMPLITUDE,
-            forcing_multiplier=FORCING_MULTIPLIER,
+            forcing_multiplier=forcing_multiplier,
             forcing_mode=mode,
             alternate_period=ALTERNATE_PERIOD,
         )
@@ -565,30 +907,46 @@ def main():
     results = []
 
     if EXPERIMENT == "constant_gaussian":
+
         for mode in FORCING_MODES:
-            results = []
-            for dt in DT_VALUES:
-                if comm.rank == 0:
-                    print(f"Running {EXPERIMENT} [{mode}]: N={N}, dt={dt}")
 
-                results.append(
-                    solve_for_dt(msh, V, Q, [bc], dt, EXPERIMENT, forcing_mode=mode)
-                )
+            for center in GAUSSIAN_CENTERS:
 
-            if comm.rank == 0:
-                OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
-                save_constant_gaussian(results, V, mode)
-                T_ANIMATION = T_FINAL if mode == "alt_G1_G2" else 0.2
-                for r in results:
-                    mask = r["times"] <= T_ANIMATION + 1e-12
-                    animate_velocity_snapshots(
-                        r["velocity_snapshots"][mask],
-                        r["times"][mask],
-                        V,
-                        r["dt"],
-                        OUTPUT_DIR,
-                        mode,
-                    )
+                for fs in FORCING_MULTIPLIERS:
+
+                    results = []
+
+                    for dt in DT_VALUES:
+
+                        if comm.rank == 0:
+                            print(
+                                f"\nRunning {EXPERIMENT}"
+                                f"\nMode: {mode}"
+                                f"\nCenter: {center}"
+                                f"\nForcing multiplier: {fs}"
+                                f"\nN: {N}"
+                                f"\ndt: {dt}"
+                            )
+
+                        results.append(
+                            solve_for_dt(
+                                msh, V, Q, [bc],
+                                dt, EXPERIMENT,
+                                forcing_mode=mode,
+                                gaussian_center=center,
+                                forcing_multiplier=fs,
+                            )
+                        )
+
+                    if comm.rank == 0:
+
+                        save_constant_gaussian(
+                            results,
+                            V,
+                            mode,
+                            gaussian_center=center,
+                            forcing_multiplier=fs,
+                        )
     else:
         # results = []
         for dt in DT_VALUES:
@@ -603,8 +961,75 @@ def main():
             OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
             if EXPERIMENT == "temporal_convergence":
                 save_temporal_convergence(results)
+            # elif EXPERIMENT == "zero_forcing":
+            #     save_zero_forcing(results)
+            #     plot_zero_forcing_energy_decay(results)
+            #     plot_final_time_kinetic_energy(results)
             elif EXPERIMENT == "zero_forcing":
                 save_zero_forcing(results)
+
+                # Extract initial velocity from the time-dependent solver
+                initial_velocity = results[0]["velocity_snapshots"][0]
+
+                # Compute eigenvalues and modal energy coefficients
+                spectral = compute_spectral_reference(initial_velocity)
+
+                verify_spectral_truncation(spectral)
+
+                # Compute continuous-time reference at T_FINAL
+                E_ref = compute_continuous_energy_reference(
+                    [T_FINAL], spectral
+                )[0]
+
+                print(
+                    f"\nContinuous-time reference at "
+                    f"T={T_FINAL:g}: {E_ref:.12e}"
+                )
+
+                # Compare FEM results with spectral references
+                print("\nFinal-time energy verification:")
+
+                print(
+                    f"{'dt':>12} "
+                    f"{'FEM energy':>20} "
+                    f"{'BE reference':>20} "
+                    f"{'Continuous ref.':>20}"
+                )
+
+                for r in results:
+
+                    dt = r["dt"]
+                    E_FEM = r["energies"][-1]
+
+                    E_BE = compute_backward_euler_energy_reference(
+                        [T_FINAL], dt, spectral
+                    )[0]
+
+
+                    rel_error_BE = abs(E_FEM - E_BE) / abs(E_BE)
+                    rel_error_cont = abs(E_FEM - E_ref) / abs(E_ref)
+
+                    print(
+                        f"{'dt':>12} "
+                        f"{'FEM energy':>20} "
+                        f"{'BE reference':>20} "
+                        f"{'Continuous ref.':>20} "
+                        f"{'Rel. error BE':>15} "
+                        f"{'Rel. error cont.':>15}"
+                    )
+
+                    print(
+                        f"{dt:12.6f} "
+                        f"{E_FEM:20.12e} "
+                        f"{E_BE:20.12e} "
+                        f"{E_ref:20.12e}"
+                        f"{rel_error_BE:15.6e} "
+                        f"{rel_error_cont:15.6e}"
+                    )
+
+                # Temporarily disable plotting
+                # plot_zero_forcing_energy_decay(results)
+                # plot_final_time_kinetic_energy(results)
 
     # results = []
     # L2_errors = []
