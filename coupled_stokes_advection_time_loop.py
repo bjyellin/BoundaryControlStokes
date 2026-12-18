@@ -39,18 +39,26 @@ import dolfinx.fem.petsc
 from petsc4py import PETSc
 import matplotlib.pyplot as plt
 
-# Spatial discretization parameters
-N_MESH = 64  # Number of mesh subdivisions in each direction
-# M_MODES = 8  # Number of streamfunction modes in x
-# N_MODES = 8  # Number of streamfunction modes in y
+# Select refinement experiment:
+# "modal", "mesh", "temporal", or "all"
+EXPERIMENT = "all"
 
-MODE_RESOLUTIONS = [4, 8, 16, 32]
+# Default spatial discretization parameters
+N_MESH = 64
+M_MODES = 16
+N_MODES = 16
 
-# Temporal discretization parameters
+# Default temporal discretization parameters
 T_INIT = 0.0
 T_FINAL = 12.0
-T_ON = 6.0  # Time at which forcing is switched off
+T_ON = 6.0
 DT = 0.1
+
+# Refinement parameters
+MODE_RESOLUTIONS = [4, 8, 16, 32]
+MESH_RESOLUTIONS = [16, 32, 64, 128]
+TIME_STEPS = [0.1, 0.05, 0.025, 0.0125]
+
 
 # Physical and forcing parameters
 mu = 0.02  # Kinematic viscosity
@@ -65,29 +73,29 @@ centered_forcing = False
 # Identifier used when saving diagnostic plots
 centered_forcing_flag = "centered" if centered_forcing else "square"
 
-# Compute the number of time steps and verify that the
-# simulation interval is an integer multiple of DT.
-nsteps = int(round((T_FINAL - T_INIT) / DT))
-if not np.isclose(nsteps * DT, T_FINAL - T_INIT):
-    raise ValueError("(T_FINAL - T_INIT) must be an integer multiple of DT")
+# # Compute the number of time steps and verify that the
+# # simulation interval is an integer multiple of DT.
+# nsteps = int(round((T_FINAL - T_INIT) / DT))
+# if not np.isclose(nsteps * DT, T_FINAL - T_INIT):
+#     raise ValueError("(T_FINAL - T_INIT) must be an integer multiple of DT")
 
-#Construct a uniform triangular mesh of the unit square
-domain = mesh.create_unit_square(MPI.COMM_WORLD, N_MESH, N_MESH, mesh.CellType.triangle)
+# #Construct a uniform triangular mesh of the unit square
+# domain = mesh.create_unit_square(MPI.COMM_WORLD, N_MESH, N_MESH, mesh.CellType.triangle)
 
-#Using continuous P1 elements for scalar and continuous vector valued P2 for the velocity
-scalar_elem = basix.ufl.element("Lagrange", domain.basix_cell(), 1)
-vec_elem = basix.ufl.element("Lagrange", domain.basix_cell(), 2, shape=(domain.geometry.dim,))
+# #Using continuous P1 elements for scalar and continuous vector valued P2 for the velocity
+# scalar_elem = basix.ufl.element("Lagrange", domain.basix_cell(), 1)
+# vec_elem = basix.ufl.element("Lagrange", domain.basix_cell(), 2, shape=(domain.geometry.dim,))
 
-Vtheta = fem.functionspace(domain, scalar_elem)
-Vvel = fem.functionspace(domain, vec_elem)
+# Vtheta = fem.functionspace(domain, scalar_elem)
+# Vvel = fem.functionspace(domain, vec_elem)
 
 
-#Extract components of the velocity space
-#Their degree of freedom coordinates are used to evaluate the modal streamfunction derivatives
-V1, _ = Vvel.sub(0).collapse()
-V2, _ = Vvel.sub(1).collapse()
-coords1 = V1.tabulate_dof_coordinates()
-coords2 = V2.tabulate_dof_coordinates()
+# #Extract components of the velocity space
+# #Their degree of freedom coordinates are used to evaluate the modal streamfunction derivatives
+# V1, _ = Vvel.sub(0).collapse()
+# V2, _ = Vvel.sub(1).collapse()
+# coords1 = V1.tabulate_dof_coordinates()
+# coords2 = V2.tabulate_dof_coordinates()
 
 def create_supg_step(domain, Vtheta, velocity, theta_prev, dt):
     """
@@ -190,8 +198,46 @@ def sync_velocity_from_psi_hat(psi_hat, velocity, V1, V2, coords1, coords2):
 # psi_hat = np.zeros((M_MODES, N_MODES), dtype=float)
 # eigvals = eigenvalues(M_MODES, N_MODES)
 
-def run_simulation(M_MODES, N_MODES):
+def run_simulation(M_MODES, N_MODES, N_MESH, DT):
 
+    """
+    Run the coupled Stokes-advection simulation with 
+    specified modal and mesh resolutions, and time step size.
+    """
+
+    #Compute number of time steps
+    nsteps = int(round((T_FINAL - T_INIT) / DT))
+
+    if not np.isclose(nsteps * DT, T_FINAL - T_INIT):
+        raise ValueError("(T_FINAL - T_INIT) must be an integer multiple of DT")
+    
+    #Ensure forcing removal occurs at a time-grid point
+    if T_ON is not None:
+        switch_step = (T_ON - T_INIT) / DT
+
+        if not np.isclose(switch_step, round(switch_step)):
+            raise ValueError(
+                "T_ON must coincide with a time-grid point"
+            )
+    
+    #Construct triangular mesh
+    domain = mesh.create_unit_square(MPI.COMM_WORLD, N_MESH, N_MESH, mesh.CellType.triangle)
+
+    #Define scalar P1 and vector P2 finite element spaces
+    scalar_elem = basix.ufl.element("Lagrange", domain.basix_cell(), 1)
+    vec_elem = basix.ufl.element("Lagrange", domain.basix_cell(), 2, shape=(domain.geometry.dim,))  
+
+    Vtheta = fem.functionspace(domain, scalar_elem)
+    Vvel = fem.functionspace(domain, vec_elem)
+
+    #Extract velocity component spaces and coordinates
+    V1, _ = Vvel.sub(0).collapse()
+    V2, _ = Vvel.sub(1).collapse()
+
+    coords1 = V1.tabulate_dof_coordinates()
+    coords2 = V2.tabulate_dof_coordinates()
+
+    #Initialize modal Stokes solver
     psi_hat = np.zeros((M_MODES, N_MODES), dtype=float)
     eigvals = eigenvalues(M_MODES, N_MODES)
 
@@ -222,6 +268,12 @@ def run_simulation(M_MODES, N_MODES):
     # Scalar diagnostics forms
     mass_form = fem.form(theta * ufl.dx)
     l2_sq_form = fem.form(theta**2 * ufl.dx)
+
+    #Compute scalar mass at t=0
+    initial_mass = domain.comm.allreduce(
+        fem.assemble_scalar(mass_form), 
+        op=MPI.SUM
+    )
 
     # Mix-norm Riesz solver: (I - Delta) eta = theta in Omega, dn(eta) = 0 on dOmega
     eta_trial = ufl.TrialFunction(Vtheta)
@@ -317,28 +369,25 @@ def run_simulation(M_MODES, N_MODES):
     return {
         "times": np.asarray(times),
         "masses": np.asarray(masses),
+        "initial_mass": initial_mass,
         "l2_sqs": np.asarray(l2_sqs),
         "mix_norms": np.asarray(mix_norms),
         "psi_norms": np.asarray(psi_norms),
         "mode_21_vals": np.asarray(mode_21_vals),
     }
 
-results = {}
+def plot_refinement_results(results, experiment_name, fixed_parameters):
 
-for K in MODE_RESOLUTIONS:
-    print(f"\nRunning simulation with M=N={K}")
-    results[K] = run_simulation(K, K)
-
-if domain.comm.rank == 0:
-
+    if MPI.COMM_WORLD.rank != 0:
+        return 
+    
     fig, axes = plt.subplots(
         2, 2, figsize=(11, 8), sharex=True
     )
 
-    for K, data in results.items():
+    for label, data in results.items():
 
         times = data["times"]
-        label = f"M=N={K}"
 
         axes[0, 0].plot(
             times, data["psi_norms"], label=label
@@ -346,7 +395,7 @@ if domain.comm.rank == 0:
 
         axes[0, 1].plot(
             times,
-            data["masses"] - data["masses"][0],
+            data["masses"] - data["initial_mass"],
             label=label
         )
 
@@ -361,9 +410,9 @@ if domain.comm.rank == 0:
     axes[0, 0].set_title("Streamfunction Coefficient Norm")
     axes[0, 0].set_ylabel(r"$\|\hat{\psi}\|_2$")
 
-    axes[0, 1].set_title("Deviation from Reference Scalar Mass")
+    axes[0, 1].set_title("Deviation from Initial Scalar Mass")
     axes[0, 1].set_ylabel(
-        r"$\mathcal{M}(t)-\mathcal{M}(t_1)$"
+        r"$\mathcal{M}(t)-\mathcal{M}(0)$"
     )
 
     axes[0, 1].ticklabel_format(
@@ -391,18 +440,70 @@ if domain.comm.rank == 0:
     axes[1, 1].set_xlabel("Time $t$")
 
     fig.suptitle(
-        "Modal Refinement of Coupled Stokes--Advection Solver\n"
-        f"N_MESH={N_MESH}, DT={DT}, mu={mu}, "
-        f"T_ON={T_ON}, T={T_FINAL}, nq={nq}, "
-        f"forcing={centered_forcing_flag}"
-    )
+    f"{experiment_name.capitalize()} Refinement "
+    "of Coupled Stokes--Advection Solver\n"
+    f"{fixed_parameters}, mu={mu}, "
+    f"T_ON={T_ON}, T={T_FINAL}, nq={nq}, "
+    f"forcing={centered_forcing_flag}")
 
     fig.tight_layout(rect=[0, 0, 1, 0.93])
 
     fig.savefig(
-        f"coupled_modal_refinement_{centered_forcing_flag}.png",
-        dpi=200
+    f"coupled_{experiment_name}_refinement_"
+    f"{centered_forcing_flag}.png",
+    dpi=200)
+
+    plt.close(fig)
+
+def run_modal_refinement():
+    results = {}
+    for M in MODE_RESOLUTIONS:
+        label = f"M=N={M}"
+        print(f"Running modal refinement: {label}")
+        data = run_simulation(M, M, N_MESH, DT)
+        results[label] = data
+    plot_refinement_results(
+        results, "modal",
+        f"N_MESH={N_MESH}, DT={DT}"
     )
+
+def run_mesh_refinement():
+    results = {}
+    for N in MESH_RESOLUTIONS:
+        label = f"N_MESH={N}"
+        print(f"Running mesh refinement: {label}")
+        data = run_simulation(M_MODES, N_MODES, N, DT)
+        results[label] = data
+    plot_refinement_results(
+        results, "mesh",
+        f"M_MODES={M_MODES}, N_MODES={N_MODES}, DT={DT}"
+    )
+
+def run_temporal_refinement():
+    results = {}
+    for dt in TIME_STEPS:
+        label = f"DT={dt}"
+        print(f"Running temporal refinement: {label}")
+        data = run_simulation(M_MODES, N_MODES, N_MESH, dt)
+        results[label] = data
+    plot_refinement_results(
+        results, "temporal",
+        f"M_MODES={M_MODES}, N_MODES={N_MODES}, N_MESH={N_MESH}"
+    )
+
+if __name__ == "__main__":
+    if EXPERIMENT == "modal":
+        run_modal_refinement()
+    elif EXPERIMENT == "mesh":
+        run_mesh_refinement()
+    elif EXPERIMENT == "temporal":
+        run_temporal_refinement()
+    elif EXPERIMENT == "all":
+        run_modal_refinement()
+        run_mesh_refinement()
+        run_temporal_refinement()
+    else:
+        raise ValueError(f"Unknown experiment type: {EXPERIMENT}")
 
 # if domain.comm.rank == 0:
 #     fig, axes = plt.subplots(2, 2, figsize=(11, 8), sharex=True)
